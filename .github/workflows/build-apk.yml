@@ -25,7 +25,7 @@ jobs:
           gradle-version: '8.7'
 
       - name: APK yig'ish (Debug)
-        run: gradle assembleDebug --stacktrace
+        run: gradle assembleDebug
 
       - name: Tayyor APK ni saqlash
         uses: actions/upload-artifact@v4
