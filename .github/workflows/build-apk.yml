@@ -13,13 +13,23 @@ jobs:
       - name: Kodni yuklab olish
         uses: actions/checkout@v4
 
-      - name: Oflayn ovoz modelini yuklash (Vosk)
+      - name: Oflayn ovoz modellarini yuklash (UZ + RU + EN + Qo'shimcha)
         run: |
-          mkdir -p app/src/main/assets
-          curl -L -o vosk-model.zip https://alphacephei.com/vosk/models/vosk-model-small-uz-0.22.zip || \
-          curl -L -o vosk-model.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
-          unzip -q -o vosk-model.zip -d app/src/main/assets/
-          rm vosk-model.zip
+          mkdir -p app/src/main/assets/models
+          # 1. O'zbek tili modeli (~50 MB)
+          curl -L -o uz.zip https://alphacephei.com/vosk/models/vosk-model-small-uz-0.22.zip || true
+          if [ -f uz.zip ]; then unzip -q -o uz.zip -d app/src/main/assets/models/ || true; rm -f uz.zip; fi
+
+          # 2. Rus tili modeli (~45 MB)
+          curl -L -o ru.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip || true
+          if [ -f ru.zip ]; then unzip -q -o ru.zip -d app/src/main/assets/models/ || true; rm -f ru.zip; fi
+
+          # 3. Ingliz tili modeli (~40 MB)
+          curl -L -o en.zip https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip || true
+          if [ -f en.zip ]; then unzip -q -o en.zip -d app/src/main/assets/models/ || true; rm -f en.zip; fi
+
+          # Hajmni ko'rsatish
+          du -sh app/src/main/assets/models/
 
       - name: JDK 17 o'rnatish
         uses: actions/setup-java@v4
@@ -33,7 +43,10 @@ jobs:
           gradle-version: '8.7'
 
       - name: APK yig'ish (Debug)
-        run: gradle assembleDebug
+        run: gradle assembleDebug --no-daemon
+
+      - name: Tayyor APK hajmini tekshirish
+        run: ls -lh app/build/outputs/apk/debug/app-debug.apk
 
       - name: Tayyor APK ni saqlash
         uses: actions/upload-artifact@v4
