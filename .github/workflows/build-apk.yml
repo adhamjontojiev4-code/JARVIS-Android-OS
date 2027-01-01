@@ -13,6 +13,14 @@ jobs:
       - name: Kodni yuklab olish
         uses: actions/checkout@v4
 
+      - name: Oflayn ovoz modelini yuklash (Vosk)
+        run: |
+          mkdir -p app/src/main/assets
+          curl -L -o vosk-model.zip https://alphacephei.com/vosk/models/vosk-model-small-uz-0.22.zip || \
+          curl -L -o vosk-model.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
+          unzip -q -o vosk-model.zip -d app/src/main/assets/
+          rm vosk-model.zip
+
       - name: JDK 17 o'rnatish
         uses: actions/setup-java@v4
         with:
