@@ -1,0 +1,34 @@
+name: Build JARVIS APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Kodni yuklab olish
+        uses: actions/checkout@v4
+
+      - name: JDK 17 o'rnatish
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Gradle sozlash
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: APK yig'ish (Debug)
+        run: |
+          chmod +x gradlew || true
+          gradle assembleDebug --no-daemon
+
+      - name: Tayyor APK ni saqlash
+        uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS-OS-Ultra-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
