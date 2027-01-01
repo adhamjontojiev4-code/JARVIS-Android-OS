@@ -1,331 +1,594 @@
 package com.adham.jarvis
 
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.Bundle
+import android.provider.MediaStore
+import android.provider.Settings
+import android.speech.RecognizerIntent
+import android.speech.tts.TextToSpeech
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.*
 import kotlin.math.cos
 import kotlin.math.sin
 
-class MainActivity : ComponentActivity() {
+data class ChatMessage(val text: String, val isUser: Boolean, val time: String)
+
+class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val brain = JarvisBrain(this)
+        tts = TextToSpeech(this, this)
 
         setContent {
-            JarvisMainScreen(brain = brain)
+            JarvisApp(
+                onSpeak = { text -> speakOut(text) },
+                onStopSpeak = { tts?.stop() }
+            )
         }
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            ttsReady = true
+            tts?.language = Locale("uz", "UZ")
+        }
+    }
+
+    private fun speakOut(text: String) {
+        if (ttsReady) {
+            val clean = text.replace("*", "").replace("#", "")
+            tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "jarvis_tts")
+        }
+    }
+
+    override fun onDestroy() {
+        tts?.stop()
+        tts?.shutdown()
+        super.onDestroy()
     }
 }
 
 @Composable
-fun JarvisMainScreen(brain: JarvisBrain) {
-    val scope = rememberCoroutineScope()
-    var inputText by remember { mutableStateOf("") }
-    var statusText by remember { mutableStateOf("Tayyorman") }
-    var responseText by remember { mutableStateOf("Salom, Adham! Qanday yordam bera olaman?") }
-    var isSpeaking by remember { mutableStateOf(false) }
-
-    // Tasdiqlash kartasi (qo'ng'iroq/SMS uchun)
-    var showConfirmCard by remember { mutableStateOf(false) }
-    var confirmTarget by remember { mutableStateOf("") }
-
-    // Sozlamalar oynasi (Gemini API kaliti uchun)
+fun JarvisApp(onSpeak: (String) -> Unit, onStopSpeak: () -> Unit) {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("jarvis_prefs", Context.MODE_PRIVATE) }
+    var apiKey by remember { mutableStateOf(prefs.getString("gemini_api_key", "") ?: "") }
     var showSettings by remember { mutableStateOf(false) }
-    var apiKeyInput by remember { mutableStateOf(brain.getApiKey()) }
+    var voiceEnabled by remember { mutableStateOf(prefs.getBoolean("voice_enabled", true)) }
 
-    val bgDark = Color(0xFF0A0A0E)
-    val goldAccent = Color(0xFFFFC107)
-    val orangeGlow = Color(0xFFFF6D00)
+    var inputText by remember { mutableStateOf("") }
+    var statusText by remember { mutableStateOf("TIZIM TAYYOR") }
+    var isThinking by remember { mutableStateOf(false) }
 
-    Box(
+    val timeFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    var currentTime by remember { mutableStateOf(timeFormat.format(Date())) }
+    var batteryLevel by remember { mutableStateOf(getBatteryLevel(context)) }
+
+    val messages = remember {
+        mutableStateListOf(
+            ChatMessage(
+                "Salom Adhamjon! Men JARVIS — yangilangan HUD va ovozli boshqaruv tizimi bilan tayyorman. Nimada yordam beray?",
+                false,
+                timeFormat.format(Date())
+            )
+        )
+    }
+
+    val brain = remember(apiKey) { JarvisBrain(apiKey) }
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            currentTime = timeFormat.format(Date())
+            batteryLevel = getBatteryLevel(context)
+            delay(15000)
+        }
+    }
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.size - 1)
+        }
+    }
+
+    fun sendMessage(rawText: String) {
+        val text = rawText.trim()
+        if (text.isEmpty() || isThinking) return
+
+        val now = timeFormat.format(Date())
+        messages.add(ChatMessage(text, true, now))
+        inputText = ""
+
+        val commandResult = tryExecuteCommand(context, text)
+        if (commandResult != null) {
+            messages.add(ChatMessage(commandResult, false, timeFormat.format(Date())))
+            statusText = "BUYRUQ BAJARILDI"
+            if (voiceEnabled) onSpeak(commandResult)
+            return
+        }
+
+        isThinking = true
+        statusText = "TAHLIL QILMOQDAMAN..."
+        scope.launch {
+            val reply = brain.ask(text)
+            messages.add(ChatMessage(reply, false, timeFormat.format(Date())))
+            isThinking = false
+            statusText = "ONLAYN"
+            if (voiceEnabled) onSpeak(reply)
+        }
+    }
+
+    val speechLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+            if (!spoken.isNullOrBlank()) {
+                sendMessage(spoken)
+            }
+        }
+    }
+
+    val bgBrush = Brush.verticalGradient(
+        colors = listOf(Color(0xFF040812), Color(0xFF091224), Color(0xFF03060C))
+    )
+
+    Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(bgDark)
-            .padding(20.dp)
+            .background(bgBrush)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .systemBarsPadding()
     ) {
-        // 1. Yuqori panel
+        // HUD Top Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.TopCenter),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0x660E1B33))
+                .border(1.dp, Color(0x4400E5FF), RoundedCornerShape(14.dp))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = "J A R V I S",
-                color = Color.White,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 4.sp
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Box(
-                    modifier = Modifier
-                        .size(42.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF1A1A22))
-                        .border(1.dp, goldAccent.copy(alpha = 0.5f), CircleShape)
-                        .clickable { showSettings = !showSettings },
-                    contentAlignment = Alignment.Center
+            Column {
+                Text(
+                    text = "J A R V I S",
+                    color = Color(0xFF00E5FF),
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    text = "$statusText • $currentTime • BAT $batteryLevel%",
+                    color = Color(0xFFFFB703),
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = {
+                        voiceEnabled = !voiceEnabled
+                        prefs.edit().putBoolean("voice_enabled", voiceEnabled).apply()
+                        if (!voiceEnabled) onStopSpeak()
+                    }
                 ) {
-                    Text(text = "⚙", color = goldAccent, fontSize = 18.sp)
+                    Icon(
+                        imageVector = if (voiceEnabled) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                        contentDescription = "Ovoz",
+                        tint = if (voiceEnabled) Color(0xFF00E5FF) else Color.Gray
+                    )
+                }
+                IconButton(onClick = { showSettings = true }) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = "Sozlamalar",
+                        tint = Color(0xFFFFB703)
+                    )
                 }
             }
         }
 
-        // 2. Markaziy Olovli-Oltin Sfera va Status
-        Column(
-            modifier = Modifier.align(Alignment.Center),
-            horizontalAlignment = Alignment.CenterHorizontally
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Arc Reactor HUD
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(185.dp),
+            contentAlignment = Alignment.Center
         ) {
-            JarvisEnergyOrb(isActive = isSpeaking, gold = goldAccent, orange = orangeGlow)
-            Spacer(modifier = Modifier.height(20.dp))
-            Text(
-                text = statusText,
-                color = goldAccent,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Spacer(modifier = Modifier.height(16.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0xFF141824))
-                    .padding(16.dp)
-            ) {
-                Text(
-                    text = responseText,
-                    color = Color.White.copy(alpha = 0.9f),
-                    fontSize = 15.sp,
-                    lineHeight = 22.sp
-                )
+            JarvisHudReactor(isThinking = isThinking)
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        // Chat History
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(messages) { msg ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = if (msg.isUser) Arrangement.End else Arrangement.Start
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = 290.dp)
+                            .clip(
+                                RoundedCornerShape(
+                                    topStart = 14.dp,
+                                    topEnd = 14.dp,
+                                    bottomStart = if (msg.isUser) 14.dp else 4.dp,
+                                    bottomEnd = if (msg.isUser) 4.dp else 14.dp
+                                )
+                            )
+                            .background(
+                                if (msg.isUser) Color(0x33FFB703) else Color(0x550C1B33)
+                            )
+                            .border(
+                                1.dp,
+                                if (msg.isUser) Color(0x88FFB703) else Color(0x6600E5FF),
+                                RoundedCornerShape(
+                                    topStart = 14.dp,
+                                    topEnd = 14.dp,
+                                    bottomStart = if (msg.isUser) 14.dp else 4.dp,
+                                    bottomEnd = if (msg.isUser) 4.dp else 14.dp
+                                )
+                            )
+                            .padding(horizontal = 12.dp, vertical = 9.dp)
+                    ) {
+                        Text(
+                            text = if (msg.isUser) "ADHAMJON • ${msg.time}" else "JARVIS • ${msg.time}",
+                            color = if (msg.isUser) Color(0xFFFFB703) else Color(0xFF00E5FF),
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = msg.text,
+                            color = Color(0xFFEAF6FF),
+                            fontSize = 14.sp,
+                            lineHeight = 19.sp
+                        )
+                    }
+                }
             }
         }
 
-        // 3. Pastki yozish paneli
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Input Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             OutlinedTextField(
                 value = inputText,
                 onValueChange = { inputText = it },
-                placeholder = { Text("Jarvis'ga yozing...", color = Color.Gray) },
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(28.dp),
+                placeholder = {
+                    Text(
+                        "Buyruq yoki savol yozing...",
+                        color = Color(0xFF6B85A3),
+                        fontSize = 13.sp
+                    )
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(26.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = goldAccent,
-                    unfocusedBorderColor = Color.DarkGray,
+                    focusedBorderColor = Color(0xFF00E5FF),
+                    unfocusedBorderColor = Color(0x6600E5FF),
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White,
-                    focusedContainerColor = Color(0xFF14141A),
-                    unfocusedContainerColor = Color(0xFF14141A)
+                    focusedContainerColor = Color(0x550A162B),
+                    unfocusedContainerColor = Color(0x440A162B)
                 ),
-                singleLine = true
+                modifier = Modifier.weight(1f)
             )
 
-            Box(
-                modifier = Modifier
-                    .size(54.dp)
-                    .clip(CircleShape)
-                    .background(goldAccent)
-                    .clickable {
-                        val query = inputText.trim()
-                        if (query.isNotEmpty()) {
-                            inputText = ""
-                            statusText = "Bajarilmoqda..."
-                            isSpeaking = true
+            Spacer(modifier = Modifier.width(8.dp))
 
-                            val fastResult = brain.tryFastCommand(query)
-                            if (fastResult != null) {
-                                if (fastResult.startsWith("CONFIRM_CALL:")) {
-                                    confirmTarget = query
-                                    showConfirmCard = true
-                                    statusText = "Tasdiqlang"
-                                    responseText = "Qo'ng'iroq qilishni tasdiqlaysizmi?"
-                                } else {
-                                    responseText = fastResult
-                                    statusText = "Gapiryapman"
-                                }
-                                isSpeaking = false
-                            } else {
-                                scope.launch {
-                                    val aiReply = brain.askGemini(query)
-                                    responseText = aiReply
-                                    statusText = "Gapiryapman"
-                                    isSpeaking = false
-                                }
-                            }
-                        }
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Text(text = "➤", color = Color.Black, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-            }
-        }
-
-        // 4. Qo'ng'iroqni tasdiqlash kartasi (Bekor / Ha)
-        if (showConfirmCard) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(Color(0xFF1A1E29))
-                    .border(1.dp, goldAccent.copy(alpha = 0.6f), RoundedCornerShape(24.dp))
-                    .padding(20.dp)
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Text(text = "Qo'ng'iroq", color = goldAccent, fontSize = 14.sp)
-                    Text(text = confirmTarget, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                showConfirmCard = false
-                                statusText = "Bekor qilindi"
-                            },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(24.dp)
-                        ) {
-                            Text("Bekor", color = Color.White)
-                        }
-                        Button(
-                            onClick = {
-                                showConfirmCard = false
-                                responseText = "Qo'ng'iroq boshlanmoqda..."
-                                statusText = "Bajarildi"
-                            },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(24.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = goldAccent)
-                        ) {
-                            Text("Ha", color = Color.Black, fontWeight = FontWeight.Bold)
-                        }
+            // Mic Button
+            IconButton(
+                onClick = {
+                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(
+                            RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                        )
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "uz-UZ")
+                        putExtra(RecognizerIntent.EXTRA_PROMPT, "JARVIS eshitmoqda...")
                     }
-                }
+                    try {
+                        speechLauncher.launch(intent)
+                    } catch (_: Exception) {
+                        statusText = "MIKROFON TOPILMADI"
+                    }
+                },
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF0D2847))
+                    .border(1.5.dp, Color(0xFF00E5FF), CircleShape)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Mic,
+                    contentDescription = "Gapirish",
+                    tint = Color(0xFF00E5FF)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(8.dp))
+
+            // Send Button
+            IconButton(
+                onClick = { sendMessage(inputText) },
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFFFB703))
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Send,
+                    contentDescription = "Yuborish",
+                    tint = Color(0xFF040812)
+                )
             }
         }
+    }
 
-        // 5. Gemini API kaliti sozlamalari
-        if (showSettings) {
-            AlertDialog(
-                onDismissRequest = { showSettings = false },
-                containerColor = Color(0xFF1A1A22),
-                title = { Text("Gemini API kaliti", color = Color.White) },
-                text = {
+    if (showSettings) {
+        var tempKey by remember { mutableStateOf(apiKey) }
+        AlertDialog(
+            onDismissRequest = { showSettings = false },
+            containerColor = Color(0xFF0B1528),
+            title = {
+                Text("JARVIS Sozlamalari", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column {
+                    Text(
+                        "Google AI Studio (Gemini) API kalitini kiriting:",
+                        color = Color(0xFFD0E4F7),
+                        fontSize = 13.sp
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
                     OutlinedTextField(
-                        value = apiKeyInput,
-                        onValueChange = { apiKeyInput = it },
-                        placeholder = { Text("AIza...", color = Color.Gray) },
+                        value = tempKey,
+                        onValueChange = { tempKey = it },
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color(0xFF00E5FF),
+                            unfocusedBorderColor = Color(0x6600E5FF),
                             focusedTextColor = Color.White,
                             unfocusedTextColor = Color.White
                         )
                     )
-                },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            brain.saveApiKey(apiKeyInput)
-                            showSettings = false
-                            responseText = "Gemini API kaliti saqlandi!"
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = goldAccent)
-                    ) {
-                        Text("Saqlash", color = Color.Black)
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showSettings = false }) {
-                        Text("Yopish", color = Color.Gray)
-                    }
                 }
-            )
-        }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        apiKey = tempKey.trim()
+                        prefs.edit().putString("gemini_api_key", apiKey).apply()
+                        showSettings = false
+                        statusText = "KALIT SAQLANDI"
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E5FF))
+                ) {
+                    Text("Saqlash", color = Color(0xFF040812), fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSettings = false }) {
+                    Text("Bekor qilish", color = Color(0xFFFFB703))
+                }
+            }
+        )
     }
 }
 
 @Composable
-fun JarvisEnergyOrb(isActive: Boolean, gold: Color, orange: Color) {
-    val infiniteTransition = rememberInfiniteTransition(label = "orb")
-    val pulse by infiniteTransition.animateFloat(
-        initialValue = 0.92f,
-        targetValue = if (isActive) 1.12f else 1.03f,
+fun JarvisHudReactor(isThinking: Boolean) {
+    val infiniteTransition = rememberInfiniteTransition(label = "hud")
+    val outerAngle by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(if (isActive) 600 else 1800, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = if (isThinking) 3500 else 12000, easing = LinearEasing)
+        ),
+        label = "outer"
+    )
+    val innerAngle by infiniteTransition.animateFloat(
+        initialValue = 360f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (isThinking) 2200 else 8000, easing = LinearEasing)
+        ),
+        label = "inner"
+    )
+    val pulse by infiniteTransition.animateFloat(
+        initialValue = 0.88f,
+        targetValue = 1.08f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(if (isThinking) 600 else 1600, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "pulse"
     )
-    val rotation by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(8000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "rotation"
-    )
 
-    Canvas(modifier = Modifier.size(220.dp)) {
+    val cyan = Color(0xFF00E5FF)
+    val gold = Color(0xFFFFB703)
+
+    Canvas(modifier = Modifier.size(180.dp)) {
         val center = Offset(size.width / 2f, size.height / 2f)
-        val radius = (size.minDimension / 3f) * pulse
+        val baseR = size.minDimension / 2f
 
-        // Tashqi radar chiziqlari
-        val bars = 48
-        for (i in 0 until bars) {
-            val angleRad = Math.toRadians((i * (360.0 / bars) + rotation))
-            val startR = radius + 16f
-            val endR = startR + if (i % 3 == 0 && isActive) 24f else 12f
-            val start = Offset(
-                center.x + (startR * cos(angleRad)).toFloat(),
-                center.y + (startR * sin(angleRad)).toFloat()
-            )
-            val end = Offset(
-                center.x + (endR * cos(angleRad)).toFloat(),
-                center.y + (endR * sin(angleRad)).toFloat()
-            )
-            drawLine(color = gold.copy(alpha = 0.7f), start = start, end = end, strokeWidth = 3f)
+        // Outer rotating dashed radar
+        rotate(outerAngle, pivot = center) {
+            for (i in 0 until 36) {
+                val rad = Math.toRadians((i * 10).toDouble())
+                val startR = baseR * 0.82f
+                val endR = baseR * if (i % 3 == 0) 0.96f else 0.89f
+                drawLine(
+                    color = if (i % 3 == 0) cyan else cyan.copy(alpha = 0.45f),
+                    start = Offset(
+                        center.x + (startR * cos(rad)).toFloat(),
+                        center.y + (startR * sin(rad)).toFloat()
+                    ),
+                    end = Offset(
+                        center.x + (endR * cos(rad)).toFloat(),
+                        center.y + (endR * sin(rad)).toFloat()
+                    ),
+                    strokeWidth = if (i % 3 == 0) 4f else 2f,
+                    cap = StrokeCap.Round
+                )
+            }
         }
 
-        // Ichki olovli-oltin sfera
+        // Middle segmented gold arcs
+        rotate(innerAngle, pivot = center) {
+            val arcR = baseR * 0.68f
+            val arcSize = Size(arcR * 2f, arcR * 2f)
+            val topLeft = Offset(center.x - arcR, center.y - arcR)
+            for (i in 0 until 3) {
+                drawArc(
+                    color = gold,
+                    startAngle = i * 120f,
+                    sweepAngle = 72f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(width = 6f, cap = StrokeCap.Round)
+                )
+            }
+        }
+
+        // Inner energy core
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(Color.White, gold, orange, Color.Transparent),
+                colors = listOf(
+                    Color.White,
+                    if (isThinking) gold else cyan,
+                    if (isThinking) Color(0xAAFF5722) else Color(0x880055AA),
+                    Color.Transparent
+                ),
                 center = center,
-                radius = radius * 1.3f
+                radius = baseR * 0.56f * pulse
             ),
-            radius = radius * 1.3f,
+            radius = baseR * 0.56f * pulse,
             center = center
         )
+
+        drawCircle(
+            color = cyan.copy(alpha = 0.65f),
+            radius = baseR * 0.52f,
+            center = center,
+            style = Stroke(width = 2.5f)
+        )
+    }
+}
+
+private fun getBatteryLevel(context: Context): Int {
+    val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+    val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+    return if (level >= 0 && scale > 0) (level * 100) / scale else 100
+}
+
+private fun tryExecuteCommand(context: Context, input: String): String? {
+    val text = input.lowercase(Locale.getDefault())
+    return try {
+        when {
+            text.contains("youtube") && text.contains("och") -> {
+                val intent = context.packageManager.getLaunchIntentForPackage("com.google.android.youtube")
+                if (intent != null) {
+                    context.startActivity(intent)
+                    "YouTube ochilmoqda, Adhamjon!"
+                } else "YouTube ilovasi topilmadi."
+            }
+            text.contains("telegram") && text.contains("och") -> {
+                val intent = context.packageManager.getLaunchIntentForPackage("org.telegram.messenger")
+                if (intent != null) {
+                    context.startActivity(intent)
+                    "Telegram ochilmoqda, Adhamjon!"
+                } else "Telegram ilovasi topilmadi."
+            }
+            text.contains("kamera") && text.contains("och") -> {
+                context.startActivity(Intent(MediaStore.ACTION_IMAGE_CAPTURE))
+                "Kamera ochilmoqda!"
+            }
+            text.contains("sozlama") && text.contains("och") -> {
+                context.startActivity(Intent(Settings.ACTION_SETTINGS))
+                "Telefon sozlamalari ochilmoqda!"
+            }
+            text.contains("chrome") && text.contains("och") -> {
+                val intent = context.packageManager.getLaunchIntentForPackage("com.android.chrome")
+                if (intent != null) {
+                    context.startActivity(intent)
+                    "Chrome brauzeri ochilmoqda!"
+                } else "Chrome topilmadi."
+            }
+            else -> null
+        }
+    } catch (_: Exception) {
+        "Ilovani ochib bo'lmadi."
     }
 }
